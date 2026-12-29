@@ -75,6 +75,25 @@ def test_mistral_uses_openai_compatible_request(monkeypatch):
     assert result.usage["output_tokens"] == 4
 
 
+def test_mistral_block_list_content_is_parsed(monkeypatch):
+    # mistral-large returns content as typed blocks (thinking + text), not a string.
+    class _BlockClient(_OpenAIClient):
+        def create(self, **kwargs):
+            type(self).calls.append(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=[
+                    {"type": "thinking", "thinking": [{"type": "text", "text": "hmm"}]},
+                    {"type": "text", "text": '{"decisions":[]}'},
+                ]))],
+                usage=SimpleNamespace(prompt_tokens=3, completion_tokens=1),
+            )
+
+    monkeypatch.setitem(__import__("sys").modules, "openai", SimpleNamespace(OpenAI=_BlockClient))
+    client = InferenceClient(provider="mistral", api_key="test-key")
+    result = client.messages.create(system="s", messages=[{"role": "user", "content": "x"}])
+    assert result.data == {"decisions": []}
+
+
 def test_mistral_key_selects_mistral(monkeypatch):
     monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
     monkeypatch.setenv("ZAI_API_KEY", "glm-key")
