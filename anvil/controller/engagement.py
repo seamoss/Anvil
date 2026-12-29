@@ -17,7 +17,6 @@ Each engagement writes to  runs/<engagement_id>/  :
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -42,7 +41,7 @@ from anvil.reporting.report import ReportGenerator
 from anvil.reporting.sarif import SarifReporter
 from anvil.schemas.authorization import AuthorizationRecord
 from anvil.schemas.finding import Finding
-from anvil.state.store import StateStore
+from anvil.state.store import RunDiff, StateStore
 from anvil.triage.engine import TriageEngine
 
 
@@ -57,7 +56,7 @@ class Engagement:
         self.guard = ScopeGuard(auth)  # raises if unsigned/tampered/expired
         self.triage = TriageEngine()
         self.state = StateStore(self.root.parent / "anvil.db")  # shared across engagements
-        self.last_diff = None
+        self.last_diff: Optional[RunDiff] = None
 
         self.audit.record(
             "engagement_opened",
@@ -123,13 +122,14 @@ class Engagement:
             last_ref = ref
 
         if logic_review and self.triage.online:
-            findings += self._run_logic_review(repo_path, last_ref or "")
+            findings += self._run_logic_review(repo_path, last_ref or "", findings)
 
         return self._triage_and_persist(
             findings, deep_deps=deep_deps, target=repo_path, reachability=reachability
         )
 
-    def _run_logic_review(self, repo_path: str, fallback_ref: str) -> List[Finding]:
+    def _run_logic_review(self, repo_path: str, fallback_ref: str, findings: List[Finding]) -> List[Finding]:
+        files = self._sample_source(repo_path, findings=findings)
         files = self._sample_source(repo_path)
         if files:
             bundle = "\n\n".join(f"=== {p} ===\n{t}" for p, t in files.items())
@@ -137,33 +137,79 @@ class Engagement:
         else:
             ref = fallback_ref
         extra = self.triage.logic_review(self.auth.engagement_id, files, ref)
-        self.audit.record("logic_review_completed", {"files_reviewed": len(files), "new_findings": len(extra)})
+        self.audit.record("logic_review_completed", {
+            "files_reviewed": len(files), "new_findings": len(extra),
+            "provider": self.triage.provider,
+            **self.triage.last_logic_review,
+        })
         return extra
 
-    @staticmethod
-    def _sample_source(repo_path: str, max_files: int = 20) -> Dict[str, str]:
-        """A conservative sampler for the logic pass — grabs a bounded set of
-        source files. Replace with call-graph/entrypoint selection later."""
+    _ENTRYPOINT_NAMES = {
+        "app.py", "main.py", "wsgi.py", "asgi.py", "manage.py", "server.py",
+        "__main__.py", "application.py", "index.js", "index.ts", "server.js",
+        "server.ts", "main.go", "main.java",
+    }
+    _ENTRYPOINT_DIRS = ("routes/", "views/", "controllers/", "api/", "handlers/", "endpoints/")
+
+    @classmethod
+    def _sample_source(
+        cls, repo_path: str, max_files: int = 20, findings: Optional[List[Finding]] = None,
+    ) -> Dict[str, str]:
+        """Bounded source sample for the logic pass, prioritized: files cited by
+        scanner findings first, then entrypoint-like files, then the rest. All
+        reads stay inside the authorized repo after symlink resolution."""
         exts = {".py", ".js", ".ts", ".go", ".java", ".rb", ".php"}
-        out: Dict[str, str] = {}
-        for p in sorted(Path(repo_path).rglob("*")):
-            if len(out) >= max_files:
-                break
-            if p.suffix in exts and p.is_file() and "node_modules" not in p.parts:
-                try:
-                    out[str(p)] = p.read_text(encoding="utf-8", errors="replace")
-                except OSError:
+        try:
+            root = Path(repo_path).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return {}
+        cited = set()
+        for f in findings or []:
+            if not f.location.file_path:
+                continue
+            try:
+                resolved = Path(f.location.file_path).resolve()
+                if resolved.is_relative_to(root):
+                    cited.add(str(resolved))
+            except (OSError, RuntimeError):
+                continue
+        scored = []
+        for p in sorted(root.rglob("*")):
+            if p.suffix not in exts or "node_modules" in p.parts:
+                continue
+            try:
+                resolved = p.resolve(strict=True)
+                if not resolved.is_relative_to(root) or not resolved.is_file():
                     continue
+            except (OSError, RuntimeError):
+                continue
+            key = str(resolved)
+            rel = resolved.relative_to(root).as_posix()
+            score = 0
+            if key in cited:
+                score += 4
+            if resolved.name in cls._ENTRYPOINT_NAMES:
+                score += 2
+            if any(d in f"/{rel}" for d in cls._ENTRYPOINT_DIRS):
+                score += 1
+            scored.append((-score, key))
+        out: Dict[str, str] = {}
+        for _, key in sorted(scored)[:max_files]:
+            try:
+                out[key] = Path(key).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
         return out
 
     # --- DAST --------------------------------------------------------------
-    @staticmethod
-    def _dast_adapters():
+    def _dast_adapters(self):
         """The DAST scanner set. http-checks is first-party and always available,
-        so the live pipeline works even when nuclei isn't installed."""
-        return [HttpChecksAdapter(), TestSslAdapter(), NucleiAdapter()]
+        so the live pipeline works even when nuclei isn't installed. Nuclei gets
+        the triage inference client so contextual templates are vetted by the
+        model (fail-closed) instead of blanket-excluded by tag."""
+        return [HttpChecksAdapter(), TestSslAdapter(), NucleiAdapter(client=self.triage._client)]
 
-    def scan_url(self, target_url: str) -> List[Finding]:
+    def scan_url(self, target_url: str, reachability: bool = False) -> List[Finding]:
         try:
             self.guard.check_url(target_url)
         except ScopeViolation as exc:
@@ -194,13 +240,16 @@ class Engagement:
                 "scanner_completed",
                 {"tool": adapter.name, "evidence_ref": ref, "raw_findings": len(found)},
             )
+            safety_events = getattr(adapter, "last_safety_events", None)
+            if safety_events:
+                self.audit.record("template_safety", {"tool": adapter.name, "events": safety_events})
             findings += found
 
-        return self._triage_and_persist(findings, target=target_url)
+        return self._triage_and_persist(findings, target=target_url, reachability=reachability)
 
     # --- shared tail -------------------------------------------------------
     def _triage_and_persist(
-        self, findings: List[Finding], deep_deps: bool = False, target: str = None,
+        self, findings: List[Finding], deep_deps: bool = False, target: Optional[str] = None,
         reachability: bool = False,
     ) -> List[Finding]:
         sca_count = sum(1 for f in findings if f.source_tool in ("trivy",))
@@ -215,16 +264,20 @@ class Engagement:
             {
                 "decisions": [{"finding_id": f.finding_id, "status": f.status.value} for f in triaged],
                 "token_usage": self.triage.usage,
+                "provider": self.triage.provider,
+                "events": self.triage.events,
             },
         )
 
         # Tier-2 reachability: LLM judgment for first-party pattern findings with
         # no proven flow (must precede scoring — reachability feeds the score).
         if reachability and target:
-            analyzer = ReachabilityAnalyzer()
+            analyzer = ReachabilityAnalyzer(client=self.triage._client)
             if analyzer.online:
                 analyzer.analyze(triaged, target)
-                self.audit.record("reachability_analyzed", {"token_usage": analyzer.usage})
+                self.audit.record("reachability_analyzed", {
+                    "token_usage": analyzer.usage, "events": analyzer.events,
+                })
 
         # Enrich with contextual risk (reachability × asset criticality ×
         # exposure), then apply suppressions and record.

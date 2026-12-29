@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
 
 from anvil.schemas.finding import Finding, FindingStatus, Location, Pipeline, Severity
 from anvil.triage.engine import _TRIAGE_CHUNK, TriageEngine
@@ -28,11 +27,16 @@ class _Messages:
         self._text_fn = text_fn
 
     def create(self, **kwargs):
+        if isinstance(kwargs["system"], str):
+            return _Resp('{"decisions": []}')
         self.calls += 1
         return _Resp(self._text_fn(kwargs))
 
 
 class _Client:
+    online = True
+    model = "test-model"
+
     def __init__(self, text_fn):
         self.messages = _Messages(text_fn)
 
@@ -86,7 +90,7 @@ def test_garbage_response_degrades_without_crashing():
     # No exception, and findings are retained (heuristic fallback), not dropped.
     assert len(out) == 3
     assert all(f.status is not FindingStatus.NEW for f in out)
-    assert any("parse failed" in (f.triage_note or "") for f in out)
+    assert any("inference unavailable" in (f.triage_note or "") for f in out)
 
 
 def test_undecided_findings_retained_not_dropped():

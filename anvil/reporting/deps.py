@@ -23,7 +23,7 @@ def _fixed_version(remediation: str) -> str:
 def aggregate(dep_findings: List[Finding]) -> Tuple[list, list]:
     """Return (vulns, licenses). Vulns are deduped across sources by
     (component, advisory id), merging which scanners flagged each."""
-    vuln_map = {}
+    vuln_map: dict = {}
     licenses = []
     for f in dep_findings:
         if f.is_license:

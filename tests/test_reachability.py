@@ -41,6 +41,8 @@ class _Messages:
 
 
 class _Client:
+    model = "test-model"
+
     def __init__(self, fn):
         self.messages = _Messages(fn)
 

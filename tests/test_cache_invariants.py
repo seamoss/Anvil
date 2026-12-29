@@ -42,11 +42,16 @@ class _Messages:
         self.calls = []
 
     def create(self, **kwargs):
+        if isinstance(kwargs.get("system"), str):
+            return _Resp()
         self.calls.append(kwargs)
         return _Resp()
 
 
 class FakeClient:
+    online = True
+    model = "test-model"
+
     def __init__(self):
         self.messages = _Messages()
 

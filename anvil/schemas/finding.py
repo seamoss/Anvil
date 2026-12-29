@@ -140,6 +140,10 @@ class Finding(BaseModel):
     # Still reported with full severity, but excluded from workflow integrations
     # (tickets, alerts, PR comments) so dev noise doesn't page production owners.
     local_only: bool = False
+    environment_source: Optional[str] = Field(
+        None, description="heuristic | llm | upstream | review; environment assessment source."
+    )
+    environment_rationale: Optional[str] = None
 
     # Accepted-risk / confirmed-false-positive, persisted in the state store.
     # Kept in the store and reports but excluded from "new" alerts and integrations.

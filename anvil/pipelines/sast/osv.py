@@ -31,7 +31,7 @@ _EXCLUDE = ("node_modules", ".claude", "/dist/", "/build/", "/vendor/")
 
 def _severity(score: Optional[str]) -> Severity:
     try:
-        s = float(score)
+        s = float(score or 0)
     except (TypeError, ValueError):
         return Severity.INFO
     if s >= 9.0:
@@ -96,7 +96,7 @@ class OsvScannerAdapter(SastAdapter):
         pkg = info.get("name", "")
         version = info.get("version", "")
 
-        vuln = next((vulns_by_id[i] for i in group.get("ids", []) if i in vulns_by_id), {})
+        vuln: dict = next((vulns_by_id[i] for i in group.get("ids", []) if i in vulns_by_id), {})
         summary = (vuln.get("summary") or vuln.get("details") or "")[:400]
 
         return Finding(

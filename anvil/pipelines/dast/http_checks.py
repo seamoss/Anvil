@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import ssl
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -94,7 +95,11 @@ class _ScopeCheckedRedirect(urllib.request.HTTPRedirectHandler):
 class HttpChecksAdapter(DastAdapter):
     binary = ""  # first-party, no external tool
 
-    def __init__(self, timeout: int = 10, probe_paths: bool = True):
+    def __init__(self, timeout: int = 10, probe_paths: bool = True, delay: float = 0.1):
+        self.timeout = timeout
+        self.probe_paths = probe_paths
+        self.delay = delay  # minimum seconds between requests (live-target politeness)
+        self._last_request = 0.0
         self.timeout = timeout
         self.probe_paths = probe_paths
 
@@ -106,9 +111,18 @@ class HttpChecksAdapter(DastAdapter):
         return True  # always available — pure stdlib
 
     # --- network ------------------------------------------------------------
+    def _throttle(self) -> None:
+        if self.delay <= 0:
+            return
+        wait = self.delay - (time.monotonic() - self._last_request)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_request = time.monotonic()
+
     def _get(self, url: str, guard: ScopeGuard, extra_headers: Optional[dict] = None,
              method: str = "GET", verify: bool = True) -> _Resp:
         guard.check_url(url)  # re-validate at request time
+        self._throttle()
         ctx = ssl.create_default_context()
         if not verify:
             ctx.check_hostname = False
@@ -136,7 +150,7 @@ class HttpChecksAdapter(DastAdapter):
 
         hdrs = {k.lower(): v for k, v in raw.headers.items()}
         cookies = raw.headers.get_all("Set-Cookie") or []
-        status = getattr(raw, "status", None) or getattr(raw, "code", 0)
+        status = int(getattr(raw, "status", None) or getattr(raw, "code", 0) or 0)
         try:
             body = raw.read(4096).decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001 - body is best-effort only

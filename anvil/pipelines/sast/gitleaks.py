@@ -2,9 +2,9 @@
 
 Detects hardcoded credentials (API keys, tokens, private keys). Findings map to
 CWE-798 (Use of Hard-coded Credentials) / OWASP A07:2021. The secret value
-itself is REDACTED from the Finding — only the rule, location, and a masked
-fingerprint are surfaced. (The raw gitleaks report, which does contain the
-secret, is written to the access-controlled evidence store, not the report.)
+itself is REDACTED everywhere Anvil persists it — both in the Finding snippet
+and in the stored evidence blob (only a masked fingerprint is kept), so raw
+secrets never land in runs/ on disk.
 
 Install:  brew install gitleaks    (or see github.com/gitleaks/gitleaks)
 """
@@ -66,6 +66,24 @@ def _mask(secret: str) -> str:
     return f"{head}…[redacted, {len(secret)} chars]"
 
 
+def _redact_report(raw: str) -> str:
+    """Return the gitleaks JSON with every secret-bearing field masked, so the
+    evidence store never contains plaintext credentials."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return "[]"
+    if not isinstance(data, list):
+        return "[]"
+    for item in data:
+        if isinstance(item, dict):
+            if item.get("Secret"):
+                item["Secret"] = _mask(str(item["Secret"]))
+            if item.get("Match"):
+                item["Match"] = _mask(str(item["Match"]))
+    return json.dumps(data)
+
+
 class GitleaksAdapter(SastAdapter):
     binary = "gitleaks"
 
@@ -110,11 +128,12 @@ class GitleaksAdapter(SastAdapter):
                 except OSError:
                     pass
 
-        ref = evidence.put(raw, label=f"gitleaks_{engagement_id}")
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"gitleaks did not return JSON: {exc}") from exc
+        # Store only the redacted report — the raw output contains plaintext secrets.
+        ref = evidence.put(_redact_report(raw), label=f"gitleaks_{engagement_id}")
 
         return ref, [self._to_finding(engagement_id, item, ref) for item in data]
 
