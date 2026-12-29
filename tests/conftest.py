@@ -1,9 +1,8 @@
 """Shared fixtures.
 
-The autouse `hermetic_env` fixture guarantees tests never read the developer's
-real `.env.local` (which holds a live ANTHROPIC_API_KEY) and never make network
-calls: it neutralizes env-file loading in the triage engine and unsets the key.
-Tests that need an online engine inject a fake client explicitly.
+The autouse `hermetic_env` fixture guarantees tests never read developer API
+keys or make network calls: it neutralizes env-file loading in the triage engine
+and unsets provider credentials. Online tests inject fake clients explicitly.
 """
 
 from __future__ import annotations
@@ -22,6 +21,9 @@ def hermetic_env(monkeypatch):
     # Don't let TriageEngine.__init__ pull the real key out of .env.local.
     monkeypatch.setattr("anvil.triage.engine.load_env", lambda *a, **k: None, raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ZAI_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.delenv("ANVIL_LLM_PROVIDER", raising=False)
     monkeypatch.setenv("ANVIL_AUTH_SIGNING_KEY", SIGNING_KEY)
 
 

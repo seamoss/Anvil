@@ -18,7 +18,7 @@ def dep(source, cve, component, cvss=8.7, severity=Severity.HIGH):
         finding_id=f"{source}-{cve}-{component}",
         engagement_id="E", pipeline=Pipeline.SAST, source_tool=source,
         rule_id=cve, title=f"{component}: {cve}", severity=severity, cvss_score=cvss,
-        remediation=f"Upgrade to 1.2.3 or later.", component=component,
+        remediation="Upgrade to 1.2.3 or later.", component=component,
         status=FindingStatus.TRIAGED, location=Location(file_path="package-lock.json"),
     )
 

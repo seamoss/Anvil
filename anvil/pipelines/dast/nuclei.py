@@ -1,9 +1,18 @@
-"""nuclei adapter — the first DAST scanner in the vertical slice.
+"""nuclei adapter — DAST scanner with an inference-gated safety posture.
 
-Runs nuclei in a deliberately non-destructive posture: only `info`/`low`/`medium`
-severity templates and the safe tag set (misconfigurations, exposures, TLS,
-tech detection). No fuzzing, no exploitation, no intrusive templates. This keeps
-the live pipeline safe for compliance scanning of running applications.
+Two passes, both non-destructive:
+
+1. Conservative pass: `info`/`low`/`medium` severity, safe tag set
+   (misconfigurations, exposures, TLS, tech detection).
+2. Contextual pass (only when an inference client is online): templates in
+   classes the old bytecheck blanket-blocked (`sqli`, `rce`) are vetted
+   per-template by the model (see `safety.py`); only templates positively
+   classified as detection-only run, by explicit template ID.
+
+The deterministic hard floor — `fuzz,intrusive,dos,brute-force` plus no
+out-of-band callbacks — is excluded in every pass and is never model-approved.
+If inference is unavailable or uncertain, pass 2 simply approves nothing
+(fail-closed to the conservative posture).
 
 Install:  brew install nuclei      (or see https://github.com/projectdiscovery/nuclei)
 """
@@ -12,11 +21,18 @@ from __future__ import annotations
 
 import json
 import subprocess
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from anvil.controller.scope_guard import ScopeGuard
 from anvil.evidence.store import EvidenceStore
+from anvil.inference.client import InferenceClient
 from anvil.pipelines.dast.base import DastAdapter
+from anvil.pipelines.dast.safety import (
+    CONTEXTUAL_TAGS,
+    HARD_EXCLUDE_TAGS,
+    classify_templates,
+    parse_template_listing,
+)
 from anvil.schemas.finding import (
     Confidence,
     Finding,
@@ -34,20 +50,58 @@ _SEVERITY_MAP = {
     "unknown": Severity.INFO,
 }
 
-# Safe posture: exclude anything intrusive. Tune per engagement policy.
+# Conservative pass: safe tag set only; contextual classes stay excluded here.
 _SAFE_TAGS = "misconfig,exposure,tech,ssl,dns,tls"
-_EXCLUDE_TAGS = "fuzz,intrusive,dos,brute-force,sqli,rce"
 
 
 class NucleiAdapter(DastAdapter):
     binary = "nuclei"
 
-    def __init__(self, timeout: int = 1800):
+    def __init__(self, timeout: int = 1800, client: Optional[InferenceClient] = None,
+                 rate_limit: int = 100):
         self.timeout = timeout
+        self.client = client
+        self.rate_limit = rate_limit  # max requests/sec against the live target
+        self.last_safety_events: List[dict] = []
 
     @property
     def name(self) -> str:
         return "nuclei"
+
+    def _base_args(self, target_url: str) -> List[str]:
+        return [
+            self.binary,
+            "-u", target_url,
+            "-jsonl",
+            "-rate-limit", str(self.rate_limit),  # don't hammer the live target
+            "-no-interactsh",  # no out-of-band callbacks
+            "-disable-update-check",
+            "-silent",
+        ]
+
+    def _run(self, args: List[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(args, capture_output=True, text=True, timeout=self.timeout)
+
+    def _parse_findings(self, engagement_id: str, stdout: str, ref: str) -> List[Finding]:
+        findings: List[Finding] = []
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            findings.append(self._to_finding(engagement_id, json.loads(line), ref))
+        return findings
+
+    def _approved_contextual_ids(self) -> Tuple[List[str], List[dict]]:
+        """List contextual-class templates and vet each with the model.
+        Fail-closed: offline/uncertain inference approves nothing."""
+        listing = self._run([
+            self.binary, "-tl", "-json",
+            "-tags", CONTEXTUAL_TAGS,
+            "-exclude-tags", HARD_EXCLUDE_TAGS,
+            "-disable-update-check", "-silent",
+        ])
+        templates = parse_template_listing(listing.stdout)
+        return classify_templates(templates, client=self.client)
 
     def scan(
         self,
@@ -59,31 +113,35 @@ class NucleiAdapter(DastAdapter):
         # Re-validate at request time — this is the guard's whole point.
         guard.check_url(target_url)
 
-        proc = subprocess.run(
-            [
-                self.binary,
-                "-u", target_url,
-                "-jsonl",
-                "-severity", "info,low,medium",
-                "-tags", _SAFE_TAGS,
-                "-exclude-tags", _EXCLUDE_TAGS,
-                "-no-interactsh",  # no out-of-band callbacks
-                "-disable-update-check",
-                "-silent",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-        )
-        raw = proc.stdout or proc.stderr
-        ref = evidence.put(raw, label=f"nuclei_{engagement_id}")
+        # Pass 1: conservative bytecheck posture (unchanged fallback). The
+        # deterministic hard floor plus the contextual classes are excluded here.
+        pass1 = self._run([
+            *self._base_args(target_url),
+            "-severity", "info,low,medium",
+            "-tags", _SAFE_TAGS,
+            "-exclude-tags", f"{HARD_EXCLUDE_TAGS},{CONTEXTUAL_TAGS}",
+        ])
 
-        findings: List[Finding] = []
-        for line in proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            findings.append(self._to_finding(engagement_id, json.loads(line), ref))
+        # Pass 2: model-vetted contextual templates (sqli/rce detection), by ID.
+        self.last_safety_events = []
+        pass2_raw = ""
+        approved: List[str] = []
+        if self.client is not None and getattr(self.client, "online", False):
+            guard.check_url(target_url)  # re-validate before the second pass
+            approved, self.last_safety_events = self._approved_contextual_ids()
+            if approved:
+                guard.check_url(target_url)
+                pass2 = self._run([
+                    *self._base_args(target_url),
+                    "-id", ",".join(approved),
+                    "-exclude-tags", HARD_EXCLUDE_TAGS,  # hard floor still applies
+                ])
+                pass2_raw = pass2.stdout or ""
+
+        raw = "\n".join(p for p in (pass1.stdout or pass1.stderr, pass2_raw) if p)
+        ref = evidence.put(raw, label=f"nuclei_{engagement_id}")
+        findings = self._parse_findings(engagement_id, pass1.stdout or "", ref)
+        findings += self._parse_findings(engagement_id, pass2_raw, ref)
         return ref, findings
 
     def _to_finding(self, engagement_id: str, result: dict, ref: str) -> Finding:

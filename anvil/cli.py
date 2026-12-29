@@ -84,7 +84,7 @@ def _run_scan(args: argparse.Namespace, kind: str) -> None:
 
     console.print(f"[bold]Engagement:[/] {eng.auth.engagement_id}")
     console.print(f"[bold]Scope:[/] {'; '.join(eng.guard.scope_summary())}")
-    console.print(f"[bold]Triage:[/] {'online (Claude)' if eng.triage.online else 'offline heuristic'}")
+    console.print(f"[bold]Triage:[/] {eng.triage.label if eng.triage.online else 'offline review'}")
 
     if kind == "repo" and getattr(args, "deep_deps", False):
         console.print(
@@ -106,7 +106,7 @@ def _run_scan(args: argparse.Namespace, kind: str) -> None:
                 reachability=args.reachability,
             )
         else:
-            findings = eng.scan_url(args.url)
+            findings = eng.scan_url(args.url, reachability=getattr(args, "reachability", False))
     except ScopeViolation as exc:
         console.print(f"[red]Scope violation:[/] {exc}")
         raise SystemExit(3)
@@ -159,28 +159,46 @@ def cmd_scan_url(args: argparse.Namespace) -> None:
 
 
 def cmd_verify_audit(args: argparse.Namespace) -> None:
-    audit_path = Path("runs") / args.engagement / "audit.jsonl"
+    if not args.path and not args.engagement:
+        console.print("[red]verify-audit needs --engagement or --path[/]")
+        raise SystemExit(2)
+    audit_path = Path(args.path) if args.path else Path("runs") / args.engagement / "audit.jsonl"
     if not audit_path.exists() or audit_path.stat().st_size == 0:
-        console.print(f"[red]No audit log found for engagement '{args.engagement}'.[/]")
+        console.print(f"[red]No audit log found at '{audit_path}'.[/]")
         raise SystemExit(2)
     log = AuditLog(audit_path)
     ok = log.verify_chain()
-    console.print(f"Audit chain for '{args.engagement}': {'[green]INTACT[/]' if ok else '[red]BROKEN[/]'}")
+    label = args.engagement or str(audit_path)
+    console.print(f"Audit chain for '{label}': {'[green]INTACT[/]' if ok else '[red]BROKEN[/]'}")
     raise SystemExit(0 if ok else 1)
+
+
+def _global_audit(path: str) -> AuditLog:
+    """The shared audit log for cross-engagement events (e.g. suppressions)."""
+    return AuditLog(Path(path))
 
 
 def cmd_suppress(args: argparse.Namespace) -> None:
     store = StateStore(args.db)
     scope, value = ("finding_id", args.finding_id) if args.finding_id else ("rule_id", args.rule_id)
-    store.add_suppression(scope, value, reason=args.reason, by=os.environ.get("USER"))
+    store.add_suppression(
+        scope, value, reason=args.reason, by=os.environ.get("USER"),
+        expires_in_days=args.expires_days,
+    )
+    _global_audit(args.audit).record("suppression_added", {
+        "scope": scope, "value": value, "reason": args.reason,
+        "by": os.environ.get("USER"), "expires_days": args.expires_days,
+    })
     console.print(f"[green]Suppressed[/] {scope}={value}"
-                  + (f" — {args.reason}" if args.reason else ""))
+                  + (f" — {args.reason}" if args.reason else "")
+                  + (f" (expires in {args.expires_days}d)" if args.expires_days else ""))
 
 
 def cmd_unsuppress(args: argparse.Namespace) -> None:
     store = StateStore(args.db)
     scope, value = ("finding_id", args.finding_id) if args.finding_id else ("rule_id", args.rule_id)
     store.remove_suppression(scope, value)
+    _global_audit(args.audit).record("suppression_removed", {"scope": scope, "value": value})
     console.print(f"[green]Removed suppression[/] {scope}={value}")
 
 
@@ -189,9 +207,14 @@ def cmd_suppressions(args: argparse.Namespace) -> None:
     if not rows:
         console.print("No suppressions.")
         return
+    now = datetime.now(timezone.utc)
     for s in rows:
+        exp = s.get("expires_at")
+        state = ""
+        if exp:
+            state = " [red]EXPIRED[/]" if datetime.fromisoformat(exp) <= now else f" (expires {exp[:10]})"
         console.print(f"{s['scope']}={s['value']}  "
-                      f"[dim]{s.get('reason') or ''} ({s.get('created_by') or '?'} @ {s['ts']})[/]")
+                      f"[dim]{s.get('reason') or ''} ({s.get('created_by') or '?'} @ {s['ts']})[/]{state}")
 
 
 def cmd_history(args: argparse.Namespace) -> None:
@@ -254,11 +277,16 @@ def build_parser() -> argparse.ArgumentParser:
     su = sub.add_parser("scan-url", help="run the DAST pipeline (safe posture)")
     su.add_argument("--auth", required=True, help="path to signed authorization YAML")
     su.add_argument("--url", required=True, help="target URL (host must be in scope)")
+    su.add_argument(
+        "--reachability", action="store_true",
+        help="LLM reachability judgment for DAST findings (adds token cost)",
+    )
     _add_output_flags(su)
     su.set_defaults(func=cmd_scan_url)
 
-    va = sub.add_parser("verify-audit", help="verify a run's hash-chained audit log")
-    va.add_argument("--engagement", required=True)
+    va = sub.add_parser("verify-audit", help="verify a hash-chained audit log")
+    va.add_argument("--engagement", required=False, help="engagement id (log at runs/<id>/audit.jsonl)")
+    va.add_argument("--path", help="explicit audit log path (e.g. runs/audit.jsonl)")
     va.set_defaults(func=cmd_verify_audit)
 
     sup = sub.add_parser("suppress", help="mark a finding_id or rule_id as accepted-risk / FP")
@@ -266,7 +294,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--finding-id")
     g.add_argument("--rule-id")
     sup.add_argument("--reason", default="")
+    sup.add_argument("--expires-days", type=float, default=None,
+                     help="auto-expire the suppression after this many days")
     sup.add_argument("--db", default=DEFAULT_DB)
+    sup.add_argument("--audit", default="runs/audit.jsonl", help="shared audit log for the event")
     sup.set_defaults(func=cmd_suppress)
 
     uns = sub.add_parser("unsuppress", help="remove a suppression")
@@ -274,6 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
     g2.add_argument("--finding-id")
     g2.add_argument("--rule-id")
     uns.add_argument("--db", default=DEFAULT_DB)
+    uns.add_argument("--audit", default="runs/audit.jsonl", help="shared audit log for the event")
     uns.set_defaults(func=cmd_unsuppress)
 
     sps = sub.add_parser("suppressions", help="list active suppressions")
@@ -289,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> None:
-    load_env()  # pick up ANTHROPIC_API_KEY / ANVIL_AUTH_SIGNING_KEY from .env(.local)
+    load_env()  # provider credentials and ANVIL_AUTH_SIGNING_KEY from .env(.local)
     args = build_parser().parse_args(argv if argv is not None else sys.argv[1:])
     args.func(args)
 

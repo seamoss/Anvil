@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 
 
 def test_signature_verifies(make_auth, signing_key):

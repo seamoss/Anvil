@@ -29,6 +29,8 @@ class _Recorder:
         self.sent_ids = []
 
     def create(self, **kwargs):
+        if isinstance(kwargs["system"], str):
+            return _Resp('{"decisions": []}')
         self.calls += 1
         payload = json.loads(kwargs["messages"][0]["content"])["findings"]
         ids = [f["finding_id"] for f in payload]
@@ -37,6 +39,9 @@ class _Recorder:
 
 
 class _Client:
+    online = True
+    model = "test-model"
+
     def __init__(self, rec):
         self.messages = rec
 

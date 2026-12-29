@@ -15,9 +15,9 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from anvil.schemas.finding import Finding, FindingStatus
 
@@ -77,14 +77,19 @@ class StateStore:
                 reason TEXT,
                 created_by TEXT,
                 ts TEXT,
+                expires_at TEXT,          -- optional ISO expiry; NULL = never expires
                 PRIMARY KEY (scope, value)
             );
             """
         )
+        # Migration: add expires_at to databases created before it existed.
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(suppressions)")}
+        if "expires_at" not in cols:
+            self._conn.execute("ALTER TABLE suppressions ADD COLUMN expires_at TEXT")
         self._conn.commit()
 
     # --- run recording / diffing -------------------------------------------
-    def record_run(self, engagement_id: str, findings: List[Finding], target: str = None) -> RunDiff:
+    def record_run(self, engagement_id: str, findings: List[Finding], target: Optional[str] = None) -> RunDiff:
         """Persist this run's reportable findings and return the diff vs the
         engagement's previous run."""
         now = datetime.now(timezone.utc).isoformat()
@@ -162,13 +167,20 @@ class StateStore:
         ]
 
     # --- suppressions ------------------------------------------------------
-    def add_suppression(self, scope: str, value: str, reason: str = None, by: str = None) -> None:
+    def add_suppression(
+        self, scope: str, value: str, reason: Optional[str] = None, by: Optional[str] = None,
+        expires_in_days: Optional[float] = None,
+    ) -> None:
         if scope not in ("finding_id", "rule_id"):
             raise ValueError("scope must be 'finding_id' or 'rule_id'")
+        now = datetime.now(timezone.utc)
+        expires_at = (
+            (now + timedelta(days=expires_in_days)).isoformat() if expires_in_days else None
+        )
         self._conn.execute(
-            "INSERT OR REPLACE INTO suppressions (scope, value, reason, created_by, ts) "
-            "VALUES (?,?,?,?,?)",
-            (scope, value, reason, by, datetime.now(timezone.utc).isoformat()),
+            "INSERT OR REPLACE INTO suppressions (scope, value, reason, created_by, ts, expires_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (scope, value, reason, by, now.isoformat(), expires_at),
         )
         self._conn.commit()
 
@@ -178,13 +190,18 @@ class StateStore:
 
     def list_suppressions(self) -> List[dict]:
         return [dict(r) for r in self._conn.execute(
-            "SELECT scope, value, reason, created_by, ts FROM suppressions ORDER BY ts"
+            "SELECT scope, value, reason, created_by, ts, expires_at FROM suppressions ORDER BY ts"
         )]
 
     def apply_suppressions(self, findings: List[Finding]) -> int:
         """Mark suppressed findings in place; return how many were suppressed."""
-        sup_fid, sup_rule = set(), set()
-        for r in self._conn.execute("SELECT scope, value FROM suppressions"):
+        sup_fid: set = set()
+        sup_rule: set = set()
+        now = datetime.now(timezone.utc)
+        for r in self._conn.execute("SELECT scope, value, expires_at FROM suppressions"):
+            exp = r["expires_at"]
+            if exp and datetime.fromisoformat(exp) <= now:
+                continue  # expired suppressions no longer apply
             (sup_fid if r["scope"] == "finding_id" else sup_rule).add(r["value"])
         n = 0
         for f in findings:
