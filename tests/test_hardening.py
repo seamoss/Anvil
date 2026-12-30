@@ -236,6 +236,25 @@ class _FakeDastAdapter:
         return ref, [f]
 
 
+def test_aggressive_flag_on_both_scans():
+    from anvil.cli import build_parser
+    repo = build_parser().parse_args(
+        ["scan-repo", "--auth", "a.yml", "--repo", "/r", "--aggressive"])
+    assert repo.aggressive and repo.logic_files == 40
+    url = build_parser().parse_args(
+        ["scan-url", "--auth", "a.yml", "--url", "https://x.example", "--aggressive"])
+    assert url.aggressive and url.reachability is False  # --aggressive sets it at runtime
+
+
+def test_contextual_tags_widened_hard_floor_intact():
+    from anvil.pipelines.dast.safety import CONTEXTUAL_TAGS, HARD_EXCLUDE_TAGS
+    for tag in ("sqli", "rce", "xss", "ssrf", "lfi", "auth-bypass", "default-login"):
+        assert tag in CONTEXTUAL_TAGS
+    for tag in ("fuzz", "intrusive", "dos", "brute-force"):
+        assert tag in HARD_EXCLUDE_TAGS
+        assert tag not in CONTEXTUAL_TAGS  # never model-approvable
+
+
 def test_scan_url_end_to_end_with_fake_adapter(tmp_path, monkeypatch, make_auth):
     monkeypatch.setattr(Engagement, "_dast_adapters", lambda self: [_FakeDastAdapter()])
     auth = make_auth(engagement_id="DAST-E2E", domains=["app.example"])

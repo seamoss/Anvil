@@ -170,12 +170,18 @@ used as a test fixture.
   sensitive paths (with a soft-404 baseline). It never sends an exploit payload
   or modifies state.
 - nuclei runs a conservative pass (`info`/`low`/`medium`, safe tag set). Templates
-  in contextual classes (e.g. `sqli`, `rce`) are no longer blanket-blocked by tag:
-  each candidate is vetted by the inference provider and only detection-only
-  templates run, by explicit ID. `fuzz`/`intrusive`/`dos`/`brute-force` and
-  out-of-band callbacks are a deterministic hard floor that the model can never
-  approve; if inference is unavailable or uncertain, contextual templates simply
-  don't run (fail-closed).
+  in contextual classes (`sqli`, `rce`, `xss`, `ssrf`, `lfi`, `redirect`,
+  `auth-bypass`, `default-login`, …) are no longer blanket-blocked by tag: each
+  candidate is vetted by the inference provider and only detection-only templates
+  run, by explicit ID. `fuzz`/`intrusive`/`dos`/`brute-force` and out-of-band
+  callbacks are a deterministic hard floor that the model can never approve; if
+  inference is unavailable or uncertain, contextual templates simply don't run
+  (fail-closed).
+- `--aggressive` on `scan-repo`/`scan-url` enables every inference pass at once
+  (LLM logic review with a larger prioritized source sample, deep dependency
+  triage, reachability, model-vetted contextual DAST templates). Scope and the
+  non-destructive hard gates are unchanged — aggressive only widens analysis
+  coverage, never target scope or payload behavior.
 - The scope guard re-validates each live URL (host + resolved IP) at request
   time to resist redirect/DNS-rebinding scope creep.
 - Live-target politeness: nuclei runs with `-rate-limit` (default 100 rps) and
