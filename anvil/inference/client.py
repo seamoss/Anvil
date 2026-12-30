@@ -66,6 +66,23 @@ def normalize_content(content: Any) -> str:
     raise InferenceError("message content must be text or text blocks")
 
 
+def response_text(content: Any) -> str:
+    """Extract text from a chat-completion message body, which may be a plain
+    string or a list of typed blocks (e.g. Mistral's thinking + text blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text":
+                    parts.append(str(block.get("text", "")))
+            elif getattr(block, "type", None) == "text":
+                parts.append(str(getattr(block, "text", "")))
+        return "\n".join(parts)
+    return str(content or "")
+
+
 _PROVIDER_KEY_ENV = {"mistral": "MISTRAL_API_KEY", "glm": "ZAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY"}
 _PROVIDER_MODEL_ENV = {"mistral": "ANVIL_MISTRAL_MODEL", "glm": "ANVIL_GLM_MODEL", "anthropic": "ANVIL_ANTHROPIC_MODEL"}
 _PROVIDER_URL_ENV = {"mistral": "ANVIL_MISTRAL_BASE_URL", "glm": "ANVIL_GLM_BASE_URL"}
@@ -217,7 +234,7 @@ class _Messages:
             choices = getattr(response, "choices", [])
             if not choices:
                 raise InferenceError(f"{label} returned no analysis")
-            text = choices[0].message.content or ""
+            text = response_text(getattr(choices[0].message, "content", None))
             return InferenceResult(data=parse_json_object(text), usage=self._usage(response))
         except InferenceError:
             raise
