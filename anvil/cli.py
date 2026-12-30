@@ -93,7 +93,19 @@ def _run_scan(args: argparse.Namespace, kind: str) -> None:
             "and significantly higher token consumption."
         )
 
-    if kind == "repo" and getattr(args, "reachability", False):
+    if getattr(args, "aggressive", False):
+        # Every inference pass at once: LLM logic review + deep dependency triage
+        # + reachability (repo), or full contextual DAST + reachability (url).
+        if kind == "repo":
+            args.logic = args.deep_deps = args.reachability = True
+        else:
+            args.reachability = True
+        console.print(
+            "[yellow]--aggressive:[/] all inference passes enabled — LLM logic review, "
+            "deep dependency triage, reachability, and model-vetted contextual DAST "
+            "templates. Higher token cost; scope and non-destructive hard gates unchanged."
+        )
+    elif kind == "repo" and getattr(args, "reachability", False):
         console.print(
             "[yellow]--reachability:[/] first-party pattern findings will be sent to "
             "the LLM with code context for reachability judgment (adds token cost)."
@@ -103,7 +115,7 @@ def _run_scan(args: argparse.Namespace, kind: str) -> None:
         if kind == "repo":
             findings = eng.scan_repo(
                 args.repo, logic_review=args.logic, deep_deps=args.deep_deps,
-                reachability=args.reachability,
+                reachability=args.reachability, logic_max_files=getattr(args, "logic_files", 40),
             )
         else:
             findings = eng.scan_url(args.url, reachability=getattr(args, "reachability", False))
@@ -271,6 +283,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="LLM reachability analysis for first-party pattern findings stuck at "
              "'unknown' (sharpens priority; adds token cost)",
     )
+    sr.add_argument(
+        "--logic-files", type=int, default=40,
+        help="max source files sampled for the LLM logic review (default 40)",
+    )
+    sr.add_argument(
+        "--aggressive", action="store_true",
+        help="enable every inference pass at once: --logic --deep-deps --reachability",
+    )
     _add_output_flags(sr)
     sr.set_defaults(func=cmd_scan_repo)
 
@@ -280,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     su.add_argument(
         "--reachability", action="store_true",
         help="LLM reachability judgment for DAST findings (adds token cost)",
+    )
+    su.add_argument(
+        "--aggressive", action="store_true",
+        help="enable every inference pass at once: model-vetted contextual DAST "
+             "templates + --reachability",
     )
     _add_output_flags(su)
     su.set_defaults(func=cmd_scan_url)

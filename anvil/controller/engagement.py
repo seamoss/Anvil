@@ -85,7 +85,7 @@ class Engagement:
                 TrivyAdapter(), OsvScannerAdapter()]
 
     def scan_repo(self, repo_path: str, logic_review: bool = False, deep_deps: bool = False,
-                  reachability: bool = False) -> List[Finding]:
+                  reachability: bool = False, logic_max_files: int = 40) -> List[Finding]:
         try:
             self.guard.check_repo(repo_path)
         except ScopeViolation as exc:
@@ -122,14 +122,16 @@ class Engagement:
             last_ref = ref
 
         if logic_review and self.triage.online:
-            findings += self._run_logic_review(repo_path, last_ref or "", findings)
+            findings += self._run_logic_review(repo_path, last_ref or "", findings,
+                                               max_files=logic_max_files)
 
         return self._triage_and_persist(
             findings, deep_deps=deep_deps, target=repo_path, reachability=reachability
         )
 
-    def _run_logic_review(self, repo_path: str, fallback_ref: str, findings: List[Finding]) -> List[Finding]:
-        files = self._sample_source(repo_path, findings=findings)
+    def _run_logic_review(self, repo_path: str, fallback_ref: str, findings: List[Finding],
+                          max_files: int = 40) -> List[Finding]:
+        files = self._sample_source(repo_path, max_files=max_files, findings=findings)
         files = self._sample_source(repo_path)
         if files:
             bundle = "\n\n".join(f"=== {p} ===\n{t}" for p, t in files.items())
@@ -153,7 +155,7 @@ class Engagement:
 
     @classmethod
     def _sample_source(
-        cls, repo_path: str, max_files: int = 20, findings: Optional[List[Finding]] = None,
+        cls, repo_path: str, max_files: int = 40, findings: Optional[List[Finding]] = None,
     ) -> Dict[str, str]:
         """Bounded source sample for the logic pass, prioritized: files cited by
         scanner findings first, then entrypoint-like files, then the rest. All

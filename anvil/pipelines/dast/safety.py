@@ -24,7 +24,11 @@ from anvil.inference.client import InferenceClient, InferenceError, response_dat
 # Never model-approved: active load, abuse, or intrusion classes.
 HARD_EXCLUDE_TAGS = "fuzz,intrusive,dos,brute-force"
 # Previously blanket-excluded by bytecheck; now assessed per template, fail-closed.
-CONTEXTUAL_TAGS = "sqli,rce"
+# The model approves only templates whose metadata shows detection-only behavior.
+CONTEXTUAL_TAGS = (
+    "sqli,rce,xss,ssrf,lfi,redirect,traversal,auth-bypass,default-login,"
+    "token,file-upload,csti,ssti,deserialization,xxe,idor,secrets"
+)
 
 _CHUNK = 50
 
