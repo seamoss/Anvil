@@ -31,6 +31,32 @@ LISTING = "\n".join([
     "not json",  # bad lines tolerated
 ])
 
+TEMPLATE_YAMLS = {
+    "sqli/detect.yaml": (
+        "id: sqli-detect\ninfo:\n  name: SQLi detection\n  severity: high\n"
+        "  tags: sqli,detect\n  description: Detects SQL injection via benign error-based probes.\n"
+    ),
+    "rce/attempt.yaml": (
+        "id: rce-attempt\ninfo:\n  name: RCE attempt\n  severity: critical\n"
+        "  tags: rce,intrusive\n  description: Attempts command execution with payloads.\n"
+    ),
+}
+
+
+def _write_templates(tmp_path):
+    root = tmp_path / "nuclei-templates"
+    for rel, text in TEMPLATE_YAMLS.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+    return root
+
+
+def _listing_for(root):
+    lines = [f"Listing available v10.5.5 nuclei templates for {root}"]
+    lines += list(TEMPLATE_YAMLS)
+    return "\n".join(lines) + "\n"
+
 
 class _FakeMessages:
     def __init__(self, fn):
@@ -55,6 +81,18 @@ def _client_returning(decisions):
 
 
 # --- parser ---------------------------------------------------------------
+
+def test_parse_template_paths_and_yaml_metadata(tmp_path):
+    from anvil.pipelines.dast.safety import parse_template_paths, templates_from_paths
+    root = _write_templates(tmp_path)
+    paths = parse_template_paths(_listing_for(root) + "random banner\n")
+    assert paths == list(TEMPLATE_YAMLS)
+    templates = templates_from_paths(paths, str(root))
+    by_id = {t["template_id"]: t for t in templates}
+    assert by_id["sqli-detect"]["severity"] == "high"
+    assert "sqli" in by_id["sqli-detect"]["tags"]
+    assert by_id["rce-attempt"]["name"] == "RCE attempt"
+
 
 def test_parse_template_listing_tolerates_noise():
     templates = parse_template_listing(LISTING)
@@ -139,7 +177,7 @@ class _FakeEvidence:
         return f"ref:{label}"
 
 
-def _mock_run(monkeypatch, listing=LISTING, scan_stdout=""):
+def _mock_run(monkeypatch, listing, scan_stdout=""):
     calls = []
 
     def fake_run(args, **kwargs):
@@ -153,7 +191,7 @@ def _mock_run(monkeypatch, listing=LISTING, scan_stdout=""):
 
 
 def test_offline_adapter_runs_single_conservative_pass(monkeypatch):
-    calls = _mock_run(monkeypatch)
+    calls = _mock_run(monkeypatch, listing="")
     adapter = NucleiAdapter(client=None)
     ref, findings = adapter.scan("E1", "https://app.example", _RecordingGuard(), _FakeEvidence())
     assert ref.startswith("ref:nuclei_E1")
@@ -166,8 +204,9 @@ def test_offline_adapter_runs_single_conservative_pass(monkeypatch):
     assert adapter.last_safety_events == []
 
 
-def test_online_adapter_runs_approved_contextual_templates(monkeypatch):
-    calls = _mock_run(monkeypatch)
+def test_online_adapter_runs_approved_contextual_templates(monkeypatch, tmp_path):
+    root = _write_templates(tmp_path)
+    calls = _mock_run(monkeypatch, listing=_listing_for(root))
     client = _client_returning([
         {"template_id": "sqli-detect", "safety": "safe", "rationale": "detection-only"},
         {"template_id": "rce-attempt", "safety": "unsafe", "rationale": "exploits"},
@@ -191,8 +230,9 @@ def test_online_adapter_runs_approved_contextual_templates(monkeypatch):
                for e in adapter.last_safety_events)
 
 
-def test_online_adapter_fail_closed_when_inference_errors(monkeypatch):
-    calls = _mock_run(monkeypatch)
+def test_online_adapter_fail_closed_when_inference_errors(monkeypatch, tmp_path):
+    root = _write_templates(tmp_path)
+    calls = _mock_run(monkeypatch, listing=_listing_for(root))
     def fn(kwargs):
         raise InferenceError("refused")
     adapter = NucleiAdapter(client=_FakeClient(fn))

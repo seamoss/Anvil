@@ -35,15 +35,33 @@ class InferenceResult:
 
 
 def parse_json_object(text: str) -> dict[str, Any]:
-    """Parse a model's JSON object, tolerating a single surrounding code fence."""
+    """Parse a model's JSON object, tolerating a surrounding code fence and
+    leading/trailing prose (extracts the first balanced {...} block)."""
     text = (text or "").strip()
     match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
     if match:
-        text = match.group(1)
+        text = match.group(1).strip()
     try:
         value = json.loads(text)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise InferenceError("model returned invalid JSON") from exc
+    except (json.JSONDecodeError, TypeError):
+        # Rescue case: prose around the object — take the first balanced block.
+        start = text.find("{")
+        if start == -1:
+            raise InferenceError("model returned invalid JSON")
+        depth = 0
+        for i in range(start, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        value = json.loads(text[start:i + 1])
+                    except (json.JSONDecodeError, TypeError) as exc:
+                        raise InferenceError("model returned invalid JSON") from exc
+                    break
+        else:
+            raise InferenceError("model returned invalid JSON")
     if not isinstance(value, dict):
         raise InferenceError("model response must be a JSON object")
     return value

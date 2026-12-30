@@ -15,8 +15,10 @@ those tags are always excluded before inference runs.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from anvil.inference.client import InferenceClient, InferenceError, response_data, validate_items
@@ -88,6 +90,44 @@ def parse_template_listing(stdout: str) -> List[dict]:
     return templates
 
 
+def parse_template_paths(stdout: str) -> List[str]:
+    """Parse `nuclei -tl` plain-text output: relative template paths, one per
+    line (a banner line may precede them)."""
+    paths = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if line.endswith(".yaml") or line.endswith(".yml"):
+            paths.append(line)
+    return paths
+
+
+def templates_from_paths(paths: List[str], templates_root: str, cap: int = 300) -> List[dict]:
+    """Read bounded metadata from template YAML files (nuclei v3 `-tl` lists
+    paths, not JSON)."""
+    root = Path(templates_root)
+    templates: List[dict] = []
+    for rel in paths[:cap]:
+        try:
+            data = yaml.safe_load((root / rel).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        info_raw: Any = data.get("info")
+        info: dict = info_raw if isinstance(info_raw, dict) else {}
+        template_id = data.get("id") or info.get("name")
+        if not template_id:
+            continue
+        templates.append({
+            "template_id": str(template_id),
+            "name": str(info.get("name", ""))[:300],
+            "severity": str(info.get("severity", ""))[:20],
+            "tags": str(info.get("tags", ""))[:300],
+            "description": str(info.get("description", ""))[:2000],
+        })
+    return templates
+
+
 def _batches(items: List[dict], size: int):
     for i in range(0, len(items), size):
         yield items[i:i + size]
@@ -100,6 +140,10 @@ def classify_templates(
     inference problem the affected chunk approves nothing."""
     events: List[dict] = []
     if not templates:
+        events.append({
+            "operation": "template_safety", "outcome": "degraded",
+            "reason": "no contextual templates listed; nothing vetted or run",
+        })
         return [], events
     if client is None or not getattr(client, "online", False):
         events.append({

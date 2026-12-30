@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 from anvil.controller.scope_guard import ScopeGuard
@@ -31,7 +32,8 @@ from anvil.pipelines.dast.safety import (
     CONTEXTUAL_TAGS,
     HARD_EXCLUDE_TAGS,
     classify_templates,
-    parse_template_listing,
+    parse_template_paths,
+    templates_from_paths,
 )
 from anvil.schemas.finding import (
     Confidence,
@@ -95,12 +97,19 @@ class NucleiAdapter(DastAdapter):
         """List contextual-class templates and vet each with the model.
         Fail-closed: offline/uncertain inference approves nothing."""
         listing = self._run([
-            self.binary, "-tl", "-json",
+            self.binary, "-tl",
             "-tags", CONTEXTUAL_TAGS,
             "-exclude-tags", HARD_EXCLUDE_TAGS,
             "-disable-update-check", "-silent",
         ])
-        templates = parse_template_listing(listing.stdout)
+        # nuclei v3 `-tl` prints relative template paths; the banner line names
+        # the templates root. Fall back to the conventional location.
+        root = next(
+            (ln.split(" for ", 1)[1].strip()
+             for ln in (listing.stdout or "").splitlines() if " for " in ln and ln.startswith("Listing")),
+            str(Path.home() / "nuclei-templates"),
+        )
+        templates = templates_from_paths(parse_template_paths(listing.stdout), root)
         return classify_templates(templates, client=self.client)
 
     def scan(

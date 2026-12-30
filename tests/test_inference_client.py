@@ -132,6 +132,11 @@ def test_json_object_rejects_prose_and_arrays():
             parse_json_object(value)
 
 
+def test_json_object_rescues_prose_wrapped_block():
+    assert parse_json_object('Here you go:\n{"decisions": []}\nHope that helps!') == {"decisions": []}
+    assert parse_json_object('{"decisions": []} trailing text') == {"decisions": []}
+
+
 class _Item(BaseModel):
     finding_id: str
     status: str
