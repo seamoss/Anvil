@@ -204,21 +204,30 @@ class Engagement:
         return out
 
     # --- DAST --------------------------------------------------------------
-    def _dast_adapters(self):
+    def _dast_adapters(self, rate_limit: int = 100):
         """The DAST scanner set. http-checks is first-party and always available,
         so the live pipeline works even when nuclei isn't installed. Nuclei gets
         the triage inference client so contextual templates are vetted by the
-        model (fail-closed) instead of blanket-excluded by tag."""
-        return [HttpChecksAdapter(), TestSslAdapter(), NucleiAdapter(client=self.triage._client)]
+        model (fail-closed) instead of blanket-excluded by tag, plus a shared
+        on-disk vetting cache so repeat scans don't re-pay the LLM cost."""
+        return [
+            HttpChecksAdapter(),
+            TestSslAdapter(),
+            NucleiAdapter(
+                client=self.triage._client,
+                rate_limit=rate_limit,
+                vetting_cache_path=str(self.root.parent / "template_vetting_cache.json"),
+            ),
+        ]
 
-    def scan_url(self, target_url: str, reachability: bool = False) -> List[Finding]:
+    def scan_url(self, target_url: str, reachability: bool = False, rate_limit: int = 100) -> List[Finding]:
         try:
             self.guard.check_url(target_url)
         except ScopeViolation as exc:
             self.audit.record("scope_violation", {"target": target_url, "error": str(exc)})
             raise
 
-        adapters = self._dast_adapters()
+        adapters = self._dast_adapters(rate_limit=rate_limit)
         if not any(a.is_available() for a in adapters):
             names = [a.name for a in adapters]
             self.audit.record("no_scanners_available", {"pipeline": "dast", "tried": names})

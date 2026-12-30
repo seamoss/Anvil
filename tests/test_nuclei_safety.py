@@ -122,6 +122,25 @@ def test_classify_needs_review_is_not_approved():
     assert approved == ["rce-attempt"]  # approval is per-template, not per-class
 
 
+def test_vetting_cache_avoids_llm_and_expires(tmp_path):
+    from anvil.pipelines.dast.safety import VettingCache
+    cache = VettingCache(tmp_path / "cache.json")
+    t = {"template_id": "x", "name": "n", "severity": "high", "tags": "sqli", "description": "d"}
+    calls = []
+
+    def fn(kwargs):
+        calls.append(kwargs)
+        return InferenceResult(
+            data={"decisions": [{"template_id": "x", "safety": "safe", "rationale": "ok"}]}, usage={})
+
+    client = _FakeClient(fn)
+    assert classify_templates([t], client, cache=cache)[0] == ["x"] and len(calls) == 1
+    assert classify_templates([t], client, cache=cache)[0] == ["x"] and len(calls) == 1  # cache hit
+    cache._data[cache.key(t)]["ts"] -= 8 * 24 * 3600  # expire
+    classify_templates([t], client, cache=cache)
+    assert len(calls) == 2  # re-vetted after TTL
+
+
 def test_classify_fails_closed_on_inference_error():
     def fn(kwargs):
         raise InferenceError("provider down")
@@ -218,6 +237,8 @@ def test_online_adapter_runs_approved_contextual_templates(monkeypatch, tmp_path
     # pass 1 (conservative) + listing + pass 2 (approved IDs only)
     assert len(calls) == 3
     assert "-tl" in calls[1]
+    assert "-tags" not in calls[1]  # aggressive vetting: no class filter, only the hard floor
+    assert calls[1][calls[1].index("-exclude-tags") + 1] == HARD_EXCLUDE_TAGS
     pass2 = calls[2]
     assert pass2[pass2.index("-id") + 1] == "sqli-detect"
     # hard floor excluded in every pass

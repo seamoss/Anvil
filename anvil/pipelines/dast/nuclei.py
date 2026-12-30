@@ -31,6 +31,7 @@ from anvil.pipelines.dast.base import DastAdapter
 from anvil.pipelines.dast.safety import (
     CONTEXTUAL_TAGS,
     HARD_EXCLUDE_TAGS,
+    VettingCache,
     classify_templates,
     parse_template_paths,
     templates_from_paths,
@@ -60,11 +61,12 @@ class NucleiAdapter(DastAdapter):
     binary = "nuclei"
 
     def __init__(self, timeout: int = 1800, client: Optional[InferenceClient] = None,
-                 rate_limit: int = 100):
+                 rate_limit: int = 100, vetting_cache_path: Optional[str] = None):
         self.timeout = timeout
         self.client = client
         self.rate_limit = rate_limit  # max requests/sec against the live target
         self.last_safety_events: List[dict] = []
+        self._cache = VettingCache(vetting_cache_path) if vetting_cache_path else None
 
     @property
     def name(self) -> str:
@@ -96,9 +98,9 @@ class NucleiAdapter(DastAdapter):
     def _approved_contextual_ids(self) -> Tuple[List[str], List[dict]]:
         """List contextual-class templates and vet each with the model.
         Fail-closed: offline/uncertain inference approves nothing."""
+        # Aggressive: vet EVERY template outside the hard floor — no -tags filter.
         listing = self._run([
             self.binary, "-tl",
-            "-tags", CONTEXTUAL_TAGS,
             "-exclude-tags", HARD_EXCLUDE_TAGS,
             "-disable-update-check", "-silent",
         ])
@@ -110,7 +112,7 @@ class NucleiAdapter(DastAdapter):
             str(Path.home() / "nuclei-templates"),
         )
         templates = templates_from_paths(parse_template_paths(listing.stdout), root)
-        return classify_templates(templates, client=self.client)
+        return classify_templates(templates, client=self.client, cache=self._cache)
 
     def scan(
         self,
