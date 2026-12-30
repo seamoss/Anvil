@@ -177,11 +177,15 @@ used as a test fixture.
   callbacks are a deterministic hard floor that the model can never approve; if
   inference is unavailable or uncertain, contextual templates simply don't run
   (fail-closed).
-- `--aggressive` on `scan-repo`/`scan-url` enables every inference pass at once
-  (LLM logic review with a larger prioritized source sample, deep dependency
-  triage, reachability, model-vetted contextual DAST templates). Scope and the
+- `--aggressive` on `scan-repo`/`scan-url` enables maximum authorized coverage:
+  every nuclei template outside the hard floor is individually vetted by the
+  model (vetting results cached for 7 days in `runs/template_vetting_cache.json`),
+  plus LLM logic review (200 prioritized files), deep dependency triage,
+  reachability, and a 250 rps ceiling (`--rate-limit` to tune). Scope and the
   non-destructive hard gates are unchanged — aggressive only widens analysis
   coverage, never target scope or payload behavior.
+- CI (`.github/workflows/ci.yml`) runs pytest + ruff F/E9 + mypy on every PR to
+  `dev`.
 - The scope guard re-validates each live URL (host + resolved IP) at request
   time to resist redirect/DNS-rebinding scope creep.
 - Live-target politeness: nuclei runs with `-rate-limit` (default 100 rps) and

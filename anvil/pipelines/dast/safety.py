@@ -14,21 +14,29 @@ those tags are always excluded before inference runs.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
+from pathlib import Path
 from typing import Any, List, Optional, Tuple
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from anvil.inference.client import InferenceClient, InferenceError, response_data, validate_items
 
-# Never model-approved: active load, abuse, or intrusion classes.
+# Never model-approved: active load, abuse, or intrusion classes. This floor is
+# deterministic on purpose — no model output can ever widen it.
 HARD_EXCLUDE_TAGS = "fuzz,intrusive,dos,brute-force"
-# Previously blanket-excluded by bytecheck; now assessed per template, fail-closed.
-# The model approves only templates whose metadata shows detection-only behavior.
+# Risky classes the conservative pass also excludes when inference is offline.
 CONTEXTUAL_TAGS = (
     "sqli,rce,xss,ssrf,lfi,redirect,traversal,auth-bypass,default-login,"
     "token,file-upload,csti,ssti,deserialization,xxe,idor,secrets"
 )
+# Aggressive mode vets EVERY template outside the hard floor (no -tags filter).
+# The model approves only templates whose metadata shows detection-only behavior.
+VET_CAP = 800
+VETTING_CACHE_TTL_S = 7 * 24 * 3600
 
 _CHUNK = 50
 
@@ -88,18 +96,97 @@ def parse_template_listing(stdout: str) -> List[dict]:
     return templates
 
 
+def parse_template_paths(stdout: str) -> List[str]:
+    """Parse `nuclei -tl` plain-text output: relative template paths, one per
+    line (a banner line may precede them)."""
+    paths = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if line.endswith(".yaml") or line.endswith(".yml"):
+            paths.append(line)
+    return paths
+
+
+class VettingCache:
+    """On-disk cache of per-template model safety decisions, keyed by the
+    template metadata hash, with a TTL. Keeps repeat scans cheap; approvals
+    expire so template changes get re-vetted."""
+
+    def __init__(self, path, ttl: int = VETTING_CACHE_TTL_S):
+        self.path = Path(path)
+        self.ttl = ttl
+        self._data: dict = {}
+        if self.path.exists():
+            try:
+                self._data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                self._data = {}
+
+    @staticmethod
+    def key(template: dict) -> str:
+        canonical = json.dumps(template, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+    def get(self, template: dict) -> Optional[str]:
+        entry = self._data.get(self.key(template))
+        if not entry:
+            return None
+        if time.time() - entry.get("ts", 0) > self.ttl:
+            return None
+        return entry.get("safety")
+
+    def put(self, template: dict, safety: str) -> None:
+        self._data[self.key(template)] = {"safety": safety, "ts": time.time()}
+
+    def save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self._data), encoding="utf-8")
+
+
+def templates_from_paths(paths: List[str], templates_root: str, cap: int = VET_CAP) -> List[dict]:
+    """Read bounded metadata from template YAML files (nuclei v3 `-tl` lists
+    paths, not JSON)."""
+    root = Path(templates_root)
+    templates: List[dict] = []
+    for rel in paths[:cap]:
+        try:
+            data = yaml.safe_load((root / rel).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, yaml.YAMLError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        info_raw: Any = data.get("info")
+        info: dict = info_raw if isinstance(info_raw, dict) else {}
+        template_id = data.get("id") or info.get("name")
+        if not template_id:
+            continue
+        templates.append({
+            "template_id": str(template_id),
+            "name": str(info.get("name", ""))[:300],
+            "severity": str(info.get("severity", ""))[:20],
+            "tags": str(info.get("tags", ""))[:300],
+            "description": str(info.get("description", ""))[:2000],
+        })
+    return templates
+
+
 def _batches(items: List[dict], size: int):
     for i in range(0, len(items), size):
         yield items[i:i + size]
 
 
 def classify_templates(
-    templates: List[dict], client: Optional[InferenceClient] = None,
+    templates: List[dict], client: Optional[InferenceClient] = None, cache: Optional[VettingCache] = None,
 ) -> Tuple[List[str], List[dict]]:
     """Return (approved_template_ids, audit_events). Fails closed: on any
-    inference problem the affected chunk approves nothing."""
+    inference problem the affected chunk approves nothing. Fresh cache
+    entries are reused without an LLM call."""
     events: List[dict] = []
     if not templates:
+        events.append({
+            "operation": "template_safety", "outcome": "degraded",
+            "reason": "no contextual templates listed; nothing vetted or run",
+        })
         return [], events
     if client is None or not getattr(client, "online", False):
         events.append({
@@ -110,7 +197,24 @@ def classify_templates(
         return [], events
 
     approved: List[str] = []
-    for chunk in _batches(templates, _CHUNK):
+    pending: List[dict] = []
+    cached = 0
+    for t in templates:
+        if cache is not None:
+            cached_safety = cache.get(t)
+            if cached_safety is not None:
+                cached += 1
+                if cached_safety == "safe":
+                    approved.append(t["template_id"])
+                continue
+        pending.append(t)
+    if cached:
+        events.append({
+            "operation": "template_safety", "outcome": "completed",
+            "source": "cache", "templates": cached, "approved": [t for t in approved],
+        })
+
+    for chunk in _batches(pending, _CHUNK):
         allowed = {t["template_id"] for t in chunk}
         try:
             response = client.messages.create(
@@ -128,8 +232,11 @@ def classify_templates(
                 "reason": str(exc)[:500], "templates": len(chunk),
             })
             continue
+        by_id = {t["template_id"]: t for t in chunk}
         chunk_approved = []
         for decision, _ in decisions:
+            if cache is not None:
+                cache.put(by_id[decision.template_id], decision.safety)
             if decision.safety == "safe":
                 approved.append(decision.template_id)
                 chunk_approved.append(decision.template_id)
@@ -140,4 +247,6 @@ def classify_templates(
                 "template_id": d.template_id, "safety": d.safety, "rationale": d.rationale,
             } for d, _ in decisions],
         })
+    if cache is not None:
+        cache.save()
     return approved, events

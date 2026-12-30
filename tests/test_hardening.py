@@ -256,7 +256,7 @@ def test_contextual_tags_widened_hard_floor_intact():
 
 
 def test_scan_url_end_to_end_with_fake_adapter(tmp_path, monkeypatch, make_auth):
-    monkeypatch.setattr(Engagement, "_dast_adapters", lambda self: [_FakeDastAdapter()])
+    monkeypatch.setattr(Engagement, "_dast_adapters", lambda self, rate_limit=100: [_FakeDastAdapter()])
     auth = make_auth(engagement_id="DAST-E2E", domains=["app.example"])
     eng = Engagement(auth, runs_dir=tmp_path / "runs")
     findings = eng.scan_url("https://app.example")

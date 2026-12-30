@@ -94,16 +94,20 @@ def _run_scan(args: argparse.Namespace, kind: str) -> None:
         )
 
     if getattr(args, "aggressive", False):
-        # Every inference pass at once: LLM logic review + deep dependency triage
-        # + reachability (repo), or full contextual DAST + reachability (url).
+        # Maximum authorized, non-destructive coverage: every inference pass at
+        # once. Repo: logic review (200 files), deep deps, reachability. Url: full
+        # model-vetted template set + reachability + higher rate ceiling. The
+        # scope guard, signed authorization, and the load/abuse template floor
+        # are unchanged hard gates.
         if kind == "repo":
             args.logic = args.deep_deps = args.reachability = True
+            args.logic_files = 200
         else:
             args.reachability = True
+            args.rate_limit = 250
         console.print(
-            "[yellow]--aggressive:[/] all inference passes enabled — LLM logic review, "
-            "deep dependency triage, reachability, and model-vetted contextual DAST "
-            "templates. Higher token cost; scope and non-destructive hard gates unchanged."
+            "[yellow]--aggressive:[/] maximum authorized coverage — all inference passes, "
+            "full model-vetted template set, higher rate ceiling. Hard gates unchanged."
         )
     elif kind == "repo" and getattr(args, "reachability", False):
         console.print(
@@ -118,7 +122,10 @@ def _run_scan(args: argparse.Namespace, kind: str) -> None:
                 reachability=args.reachability, logic_max_files=getattr(args, "logic_files", 40),
             )
         else:
-            findings = eng.scan_url(args.url, reachability=getattr(args, "reachability", False))
+            findings = eng.scan_url(
+                args.url, reachability=getattr(args, "reachability", False),
+                rate_limit=getattr(args, "rate_limit", 100),
+            )
     except ScopeViolation as exc:
         console.print(f"[red]Scope violation:[/] {exc}")
         raise SystemExit(3)
@@ -303,9 +310,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     su.add_argument(
         "--aggressive", action="store_true",
-        help="enable every inference pass at once: model-vetted contextual DAST "
-             "templates + --reachability",
+        help="maximum authorized coverage: all vetted templates + reachability + "
+             "250 rps ceiling (hard gates unchanged)",
     )
+    su.add_argument("--rate-limit", type=int, default=100,
+                    help="max requests/sec for nuclei against the live target (default 100)")
     _add_output_flags(su)
     su.set_defaults(func=cmd_scan_url)
 

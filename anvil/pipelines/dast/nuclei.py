@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 from anvil.controller.scope_guard import ScopeGuard
@@ -30,8 +31,10 @@ from anvil.pipelines.dast.base import DastAdapter
 from anvil.pipelines.dast.safety import (
     CONTEXTUAL_TAGS,
     HARD_EXCLUDE_TAGS,
+    VettingCache,
     classify_templates,
-    parse_template_listing,
+    parse_template_paths,
+    templates_from_paths,
 )
 from anvil.schemas.finding import (
     Confidence,
@@ -58,11 +61,12 @@ class NucleiAdapter(DastAdapter):
     binary = "nuclei"
 
     def __init__(self, timeout: int = 1800, client: Optional[InferenceClient] = None,
-                 rate_limit: int = 100):
+                 rate_limit: int = 100, vetting_cache_path: Optional[str] = None):
         self.timeout = timeout
         self.client = client
         self.rate_limit = rate_limit  # max requests/sec against the live target
         self.last_safety_events: List[dict] = []
+        self._cache = VettingCache(vetting_cache_path) if vetting_cache_path else None
 
     @property
     def name(self) -> str:
@@ -94,14 +98,21 @@ class NucleiAdapter(DastAdapter):
     def _approved_contextual_ids(self) -> Tuple[List[str], List[dict]]:
         """List contextual-class templates and vet each with the model.
         Fail-closed: offline/uncertain inference approves nothing."""
+        # Aggressive: vet EVERY template outside the hard floor — no -tags filter.
         listing = self._run([
-            self.binary, "-tl", "-json",
-            "-tags", CONTEXTUAL_TAGS,
+            self.binary, "-tl",
             "-exclude-tags", HARD_EXCLUDE_TAGS,
             "-disable-update-check", "-silent",
         ])
-        templates = parse_template_listing(listing.stdout)
-        return classify_templates(templates, client=self.client)
+        # nuclei v3 `-tl` prints relative template paths; the banner line names
+        # the templates root. Fall back to the conventional location.
+        root = next(
+            (ln.split(" for ", 1)[1].strip()
+             for ln in (listing.stdout or "").splitlines() if " for " in ln and ln.startswith("Listing")),
+            str(Path.home() / "nuclei-templates"),
+        )
+        templates = templates_from_paths(parse_template_paths(listing.stdout), root)
+        return classify_templates(templates, client=self.client, cache=self._cache)
 
     def scan(
         self,
