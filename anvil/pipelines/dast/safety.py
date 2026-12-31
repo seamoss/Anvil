@@ -216,21 +216,29 @@ def classify_templates(
 
     for chunk in _batches(pending, _CHUNK):
         allowed = {t["template_id"] for t in chunk}
-        try:
-            response = client.messages.create(
-                model=client.model, max_tokens=8000,
-                system=_SYSTEM,
-                messages=[{"role": "user", "content": json.dumps({"templates": chunk})}],
-            )
-            decisions = validate_items(
-                response_data(response), "decisions", _TemplateDecision, allowed,
-                id_attr="template_id",
-            )
-        except InferenceError as exc:
-            events.append({
-                "operation": "template_safety", "outcome": "degraded",
-                "reason": str(exc)[:500], "templates": len(chunk),
-            })
+        # One stricter retry per chunk: live models occasionally wrap the JSON
+        # in prose; fail-closed still applies if the retry also fails.
+        decisions = None
+        for attempt, system in enumerate((_SYSTEM, _SYSTEM + "\nReturn ONLY the JSON object. No prose, no markdown.")):
+            try:
+                response = client.messages.create(
+                    model=client.model, max_tokens=8000,
+                    system=system,
+                    messages=[{"role": "user", "content": json.dumps({"templates": chunk})}],
+                )
+                decisions = validate_items(
+                    response_data(response), "decisions", _TemplateDecision, allowed,
+                    id_attr="template_id",
+                )
+                break
+            except InferenceError as exc:
+                if attempt == 0:
+                    continue
+                events.append({
+                    "operation": "template_safety", "outcome": "degraded",
+                    "reason": str(exc)[:500], "templates": len(chunk),
+                })
+        if decisions is None:
             continue
         by_id = {t["template_id"]: t for t in chunk}
         chunk_approved = []

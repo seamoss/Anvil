@@ -141,6 +141,25 @@ def test_vetting_cache_avoids_llm_and_expires(tmp_path):
     assert len(calls) == 2  # re-vetted after TTL
 
 
+def test_classify_retries_once_with_stricter_prompt():
+    calls = []
+
+    def fn(kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise InferenceError("model returned invalid JSON")
+        return InferenceResult(
+            data={"decisions": [{"template_id": "sqli-detect", "safety": "safe", "rationale": "ok"}]},
+            usage={})
+
+    client = _FakeClient(fn)
+    templates = parse_template_listing(LISTING)[:1]
+    approved, events = classify_templates(templates, client)
+    assert approved == ["sqli-detect"]
+    assert len(calls) == 2
+    assert "ONLY the JSON" in calls[1]["system"]
+
+
 def test_classify_fails_closed_on_inference_error():
     def fn(kwargs):
         raise InferenceError("provider down")
