@@ -51,8 +51,13 @@ class BanditAdapter(SastAdapter):
     def scan(
         self, engagement_id: str, repo_path: str, evidence: EvidenceStore
     ) -> Tuple[str, List[Finding]]:
+        # Never scan vendored/dependency or build output — it floods findings
+        # and token cost with third-party noise.
+        excludes = ",".join(
+            f"{repo_path}/{d}" for d in (".venv", "venv", "node_modules", "dist", "build", ".git", "__pycache__")
+        )
         proc = subprocess.run(
-            [self.binary, "-r", repo_path, "-f", "json", "-q"],
+            [self.binary, "-r", repo_path, "-f", "json", "-q", "-x", excludes],
             capture_output=True,
             text=True,
             timeout=self.timeout,

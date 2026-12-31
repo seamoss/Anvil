@@ -176,8 +176,9 @@ class Engagement:
             except (OSError, RuntimeError):
                 continue
         scored = []
+        skip_dirs = {"node_modules", ".venv", "venv", "dist", "build", ".git", "__pycache__"}
         for p in sorted(root.rglob("*")):
-            if p.suffix not in exts or "node_modules" in p.parts:
+            if p.suffix not in exts or skip_dirs & set(p.parts):
                 continue
             try:
                 resolved = p.resolve(strict=True)
